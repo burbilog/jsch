@@ -26,9 +26,12 @@
 
 package com.jcraft.jsch;
 
+import java.io.IOException;
 import java.io.PipedOutputStream;
 import java.net.Socket;
 import java.util.Vector;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 
 public class ChannelForwardedTCPIP extends Channel {
 
@@ -40,7 +43,17 @@ public class ChannelForwardedTCPIP extends Channel {
 
   private static final int TIMEOUT = 10 * 1000;
 
-  private Socket socket = null;
+  // package-private for tests
+  volatile Socket socket = null;
+
+  /*
+   * TCP half-close for socket-backed channels: after local EOF the channel thread waits for
+   * remoteDone and then closes the channel itself. The session reader thread (eof_remote) only
+   * shuts down the socket and counts the latch down: it never writes packets, takes the channel
+   * monitor or calls disconnect(), because Session.write() waits while a key re-exchange is in
+   * progress and only the reader thread can complete it.
+   */
+  private final CountDownLatch remoteDone = new CountDownLatch(1);
   private ForwardedTCPIPDaemon daemon = null;
   private Config config = null;
 
@@ -95,6 +108,16 @@ public class ChannelForwardedTCPIP extends Channel {
         i = io.in.read(buf.buffer, 14, buf.buffer.length - 14 - _session.getBufferMargin());
         if (i <= 0) {
           eof();
+          if (socket == null) {
+            break;
+          }
+          // Half-close: keep the channel open so data from the peer can still be delivered to the
+          // socket, and close it here once the remote direction is done too.
+          while (!remoteDone.await(1, TimeUnit.SECONDS)) {
+            if (!isConnected()) {
+              return;
+            }
+          }
           break;
         }
         packet.reset();
@@ -114,6 +137,38 @@ public class ChannelForwardedTCPIP extends Channel {
     // thread=null;
     // eof();
     disconnect();
+  }
+
+  @Override
+  void eof_remote() {
+    Socket s = socket;
+    if (s == null) {
+      super.eof_remote();
+      return;
+    }
+    if (eof_remote || close) {
+      return;
+    }
+    eof_remote = true;
+    try {
+      // Half-close: shut down only the output direction instead of closing the whole socket.
+      s.shutdownOutput();
+    } catch (IOException | UnsupportedOperationException e) {
+      // Half-close failed or is not supported by this socket: close the socket. The channel thread
+      // then sees the read fail (or is woken below) and closes the channel.
+      try {
+        s.close();
+      } catch (IOException ee) {
+        // ignore
+      }
+    }
+    remoteDone.countDown();
+  }
+
+  @Override
+  public void disconnect() {
+    super.disconnect();
+    remoteDone.countDown();
   }
 
   @Override
